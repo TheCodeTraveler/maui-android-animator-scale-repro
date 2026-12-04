@@ -1,0 +1,134 @@
+name: Repro
+
+on:
+    push:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: repro-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    DOTNET_NOLOGO: 'true'
+    DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+    leg:
+        name: ${{ matrix.leg }}
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    -   leg: bug-api25
+                        api: 25
+                        scale: 0
+                        ticker: stock
+                        expect: hang
+                    -   leg: bug-api24
+                        api: 24
+                        scale: 0
+                        ticker: stock
+                        expect: hang
+                    -   leg: control-api24
+                        api: 24
+                        scale: 1
+                        ticker: stock
+                        expect: complete
+                    -   leg: control-api25
+                        api: 25
+                        scale: 1
+                        ticker: stock
+                        expect: complete
+                    -   leg: fix-api25
+                        api: 25
+                        scale: 0
+                        ticker: fixed
+                        expect: complete-immediately
+                    -   leg: contrast-api26
+                        api: 26
+                        scale: 0
+                        ticker: stock
+                        expect: complete-immediately
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Setup .NET SDK
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    global-json-file: global.json
+
+            -   name: Setup Java
+                uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+                with:
+                    distribution: 'microsoft'
+                    java-version: '21'
+
+            -   name: Install .NET MAUI Android workload
+                run: |
+                    dotnet workload install maui-android
+                    dotnet --info
+                    dotnet workload list
+
+            -   name: Restore
+                run: dotnet restore AnimatorScaleRepro.csproj -p:Configuration=Release -p:Ticker=${{ matrix.ticker }}
+
+            -   name: Build the ${{ matrix.ticker }}-ticker APK
+                run: dotnet publish AnimatorScaleRepro.csproj -c Release -f net11.0-android -p:Ticker=${{ matrix.ticker }} --no-restore
+
+            -   name: Setup KVM
+                run: |
+                    echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                    sudo udevadm control --reload-rules
+                    sudo udevadm trigger --name-match=kvm --settle
+                    test -r /dev/kvm && test -w /dev/kvm || { echo '::error::/dev/kvm is not usable.'; exit 1; }
+
+            -   name: Run the app on an API ${{ matrix.api }} emulator
+                timeout-minutes: 30
+                uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+                with:
+                    api-level: ${{ matrix.api }}
+                    target: google_apis
+                    arch: x86_64
+                    cores: 4
+                    ram-size: 2048M
+                    disk-size: 6000M
+                    force-avd-creation: false
+                    emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+                    disable-animations: false
+                    script: bash ci/run-leg.sh ${{ matrix.leg }} ${{ matrix.scale }}
+
+            -   name: Assert the ${{ matrix.leg }} leg
+                if: ${{ !cancelled() }}
+                run: |
+                    python3 -I ci/assert-leg.py --leg ${{ matrix.leg }} --dir artifacts/${{ matrix.leg }} --expect ${{ matrix.expect }} --api ${{ matrix.api }} --scale ${{ matrix.scale }} --ticker ${{ matrix.ticker }} | tee -a "$GITHUB_STEP_SUMMARY"
+                    exit "${PIPESTATUS[0]}"
+
+            -   name: Upload results
+                if: always()
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+                with:
+                    name: results-${{ matrix.leg }}
+                    path: artifacts/${{ matrix.leg }}
+                    if-no-files-found: warn
+
+    verdict:
+        name: verdict
+        needs: leg
+        if: always()
+        runs-on: ubuntu-24.04
+        steps:
+            -   name: Assert every leg met its expectation
+                run: |
+                    {
+                        echo '### Verdict'
+                        echo
+                        echo 'Green only when both bug legs show the hang and the controls, fix and contrast legs are clean. Result of all legs: `${{ needs.leg.result }}`.'
+                    } | tee -a "$GITHUB_STEP_SUMMARY"
+                    test '${{ needs.leg.result }}' = 'success'
