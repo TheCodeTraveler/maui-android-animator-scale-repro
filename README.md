@@ -50,9 +50,9 @@ One app, built with `-p:Ticker=<stock|fixed>`. At startup it logs `RESULT key=va
 
 The workflow is green only when both bug legs show the hang and both controls, fix and contrast legs are clean. The scale is set with `adb shell settings put global animator_duration_scale` and read back by the app.
 
-CI: (run link added after the first run)
+CI: [proving run](https://github.com/TheCodeTraveler/maui-android-animator-scale-repro/actions/runs/47284401578)
 
-Upstream issue: (to be filed)
+Upstream issue: dotnet/maui#41250
 
 ## Root cause
 
